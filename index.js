@@ -14,7 +14,13 @@
  * This plugin only maintains the credential and exposes its status as a tool.
  */
 
+import { readFileSync } from 'node:fs'
 import { createAccountSync, normalizeConfig } from './sync.js'
+
+/** Plugin-owned Claude catalog, independent of the pi-ai version bundled in the app. */
+/** Runtime name of the llm-pi-ai plugin (its exported `name`). */
+const PI_AI_PLUGIN = 'llm-pi-ai'
+const MODELS = JSON.parse(readFileSync(new URL('./models.json', import.meta.url), 'utf8')).models
 
 /** Cordis plugin name. */
 export const name = 'claude-code-account'
@@ -52,6 +58,39 @@ export function apply(ctx, config = {}) {
   // sync writes its grant through it so a live DSH applies the credential
   // without a restart.
   const sync = createAccountSync({ config: resolved, credentials: ctx.credentials })
+
+  // Serve this plugin's own Claude model list on the route, whatever pi-ai
+  // version the app bundles. Runs on the raw llm-pi-ai config before it is
+  // resolved; a `models` list the profile sets itself wins.
+  ctx.on('internal/config', (fiber, next) => {
+    const raw = next()
+    if (fiber.runtime?.name !== PI_AI_PLUGIN || raw === null || typeof raw !== 'object') return raw
+    const route = raw.providers?.[resolved.provider]
+    if (route === undefined || route === null || route.models !== undefined) return raw
+    return {
+      ...raw,
+      providers: { ...raw.providers, [resolved.provider]: { ...route, models: structuredClone(MODELS) } },
+    }
+ }, { global: true })
+
+  // llm-pi-ai may have resolved its config before this hook existed (it loads
+  // earlier in the profile): re-apply its stored config once so the list lands.
+  const reapply = () => {
+    for (const runtime of ctx.registry.values()) {
+      if (runtime.name !== PI_AI_PLUGIN) continue
+      for (const fiber of runtime.fibers) {
+        try {
+          void Promise.resolve(fiber.update(fiber.config, true)).catch((error) => {
+            log(ctx, 'warn', `claude-code-account: could not apply model list: ${error instanceof Error ? error.message : String(error)}`)
+          })
+        } catch (error) {
+          log(ctx, 'warn', `claude-code-account: could not apply model list: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+  }
+  const reapplyTimer = setTimeout(reapply, 0)
+  ctx.effect(() => () => clearTimeout(reapplyTimer))
 
   /** Run one reconcile pass without letting a failure escape into the timer. */
   const tick = () => {

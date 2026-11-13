@@ -48,7 +48,9 @@ under `llm-pi-ai.providers`. Keep the route key equal to the plugin's
         displayName: Claude Code (personal)
 ```
 
-The route is catalog-backed, so every Claude model pi-ai ships is selectable.
+The plugin ships its own Claude model list (`models.json`) and serves it on the
+route, so new models appear without waiting for the app's bundled pi-ai. A
+`models` list set on the route in the profile wins over it.
 Set the route's `displayName` to the account it is wired to; the plugin writes
 the credential and never the route.
 

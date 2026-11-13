@@ -1,6 +1,6 @@
 {
   "name": "@trmquang93/dsh-claude-code-account",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Use a Claude Code (Claude Pro/Max) sign-in as a DSH model provider: keeps the pi-ai credential record in sync with the Claude Code keychain, refreshing when the token expires.",
   "type": "module",
   "license": "MIT",
@@ -29,6 +29,7 @@
     "index.js",
     "sync.js",
     "cordis.patch.yml",
+    "models.json",
     "README.md",
     "LICENSE"
   ],
