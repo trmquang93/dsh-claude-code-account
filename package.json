@@ -1,0 +1,52 @@
+{
+  "name": "@trmquang93/dsh-claude-code-account",
+  "version": "1.0.1",
+  "description": "Use a Claude Code (Claude Pro/Max) sign-in as a DSH model provider: keeps the pi-ai credential record in sync with the Claude Code keychain, refreshing when the token expires.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "claude-code",
+    "anthropic",
+    "model-provider"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trmquang93/dsh-claude-code-account.git"
+  },
+  "bugs": {
+    "url": "https://github.com/trmquang93/dsh-claude-code-account/issues"
+  },
+  "homepage": "https://github.com/trmquang93/dsh-claude-code-account#readme",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./sync": "./sync.js"
+  },
+  "files": [
+    "index.js",
+    "sync.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.9",
+    "dsh": "^0.2.2-rc.2"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

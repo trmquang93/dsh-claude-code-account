@@ -1,0 +1,177 @@
+/**
+ * `@local/dsh-claude-code-account` — use a Claude Code sign-in as a DSH model provider.
+ *
+ * Claude Code keeps its Claude Pro/Max OAuth grant in the login keychain, one
+ * item per `CLAUDE_CONFIG_DIR`. DSH's pi-ai adapter keeps its own copy of that
+ * grant in the credential record `llm-pi-ai/<provider>` and refreshes it when
+ * it expires. This plugin keeps the two sides on the same rotating chain, so
+ * the Claude Code account named in the plugin config powers DSH model requests
+ * (through the `anthropic` provider route) without a second OAuth sign-in and
+ * without breaking the account's Claude Code CLI login.
+ *
+ * The provider route itself is configuration, not code: `llm-pi-ai` must list
+ * `anthropic` in its `providers` dict (the profile's `cordis.patch.yml` does).
+ * This plugin only maintains the credential and exposes its status as a tool.
+ */
+
+import { createAccountSync, normalizeConfig } from './sync.js'
+
+/** Cordis plugin name. */
+export const name = 'claude-code-account'
+
+/** The credential store is the whole reason this plugin exists. */
+export const inject = ['credentials']
+
+/** Guidance sentence installed into the system prompt. */
+const GUIDANCE =
+  'DSH can use a Claude Code account (Claude Pro/Max) through the `anthropic` provider route. ' +
+  '`claude_code_account` reports which Claude Code account is powering it (email, plan, token expiry) and can force a token sync; ' +
+  'the account, config directory and provider route live in the plugin configuration and the profile `cordis.patch.yml`.'
+
+/**
+ * Log through the host logger, tolerating a composition without one.
+ * @param {object} ctx - plugin context.
+ * @param {'info'|'warn'} level - log level.
+ * @param {string} message - message to log.
+ */
+function log(ctx, level, message) {
+  const logger = ctx.logger
+  if (logger !== undefined && typeof logger[level] === 'function') logger[level](message)
+}
+
+/**
+ * Mount the sync timer and the status tool.
+ * @param {object} ctx - Cordis plugin context.
+ * @param {object} [config] - plugin configuration.
+ */
+export function apply(ctx, config = {}) {
+  // Fail loud at load on a config mistake (unknown account, bad durations):
+  // a typo must not silently leave DSH without a credential.
+  const resolved = normalizeConfig(config)
+  // The static `inject` above guarantees the service before `apply` runs; the
+  // sync writes its grant through it so a live DSH applies the credential
+  // without a restart.
+  const sync = createAccountSync({ config: resolved, credentials: ctx.credentials })
+
+  /** Run one reconcile pass without letting a failure escape into the timer. */
+  const tick = () => {
+    sync
+      .syncOnce()
+      .then((status) => {
+        log(
+          ctx,
+          'info',
+          `claude-code-account: ${status.account} ${status.subscriptionType ?? 'signed in'} ` +
+            `(${status.email ?? status.configDir}), access token valid for ${status.accessExpiresInMinutes} min ` +
+            `via ${status.source}`,
+        )
+      })
+      .catch((error) => {
+        log(ctx, 'warn', `claude-code-account: sync failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+  }
+
+  // Startup pass plus a periodic re-check. The interval is well below the
+  // access-token lifetime, so DSH's own request path almost never has to
+  // refresh and the two sides stay on one chain.
+  ctx.effect(() => {
+    tick()
+    const timer = setInterval(tick, resolved.intervalMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  })
+
+  ctx.inject(['tools'], (toolsCtx) => {
+    toolsCtx.effect(() => {
+      const registration = toolsCtx.tools.register({
+        name: 'claude_code_account',
+        description:
+          'Show or refresh the Claude Code account that powers this session\'s `anthropic` provider route. ' +
+          'Reports the account email, subscription and access-token expiry, and whether DSH holds the matching credential; ' +
+          'action:"sync" forces a reconcile/refresh against the Claude Code keychain. It never prints tokens.',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            action: {
+              type: 'string',
+              enum: ['status', 'sync'],
+              description: 'status (default) reads the current state; sync refreshes when the token is near expiry.',
+            },
+          },
+        },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              account: { type: 'string' },
+              configDir: { type: 'string' },
+              keychainService: { type: 'string' },
+              provider: { type: 'string' },
+              providerRegistered: { type: 'boolean' },
+              email: { type: 'string' },
+              subscriptionType: { type: 'string' },
+              planTier: { type: 'string' },
+              accessExpiresAt: { type: 'string' },
+              accessExpiresInMinutes: { type: 'number' },
+              source: { type: 'string' },
+              recordConfigured: { type: 'boolean' },
+              lastSyncAt: { type: 'string' },
+              lastError: { type: 'string' },
+            },
+          },
+          render: (_args, value) => [
+            {
+              type: 'text',
+              text:
+                `Claude Code account: ${value.email ?? value.configDir} (${value.subscriptionType ?? 'unknown plan'})\n` +
+                `route: ${value.provider}${value.providerRegistered === false ? ' (NOT registered — add it to llm-pi-ai)' : ''}\n` +
+                `access token: ${value.accessExpiresAt ?? 'unknown'}` +
+                (value.accessExpiresInMinutes === undefined ? '' : ` (${value.accessExpiresInMinutes} min)`) +
+                `\ncredential record: ${value.recordConfigured ? 'set' : 'missing'}, source: ${value.source ?? 'none'}` +
+                (value.lastError === undefined ? '' : `\nlast error: ${value.lastError}`),
+            },
+          ],
+        },
+        async execute(args) {
+          const status = args.action === 'sync' ? await sync.syncOnce({ force: true }) : sync.status()
+          const llm = ctx.get('llm')
+          const registered =
+            llm === undefined
+              ? undefined
+              : llm
+                  .listProviders()
+                  .some((entry) => entry?.id === resolved.provider || entry?.provider === resolved.provider || entry?.name === resolved.provider)
+          return {
+            account: status.account,
+            configDir: status.configDir,
+            keychainService: status.keychainService,
+            provider: resolved.provider,
+            ...(registered === undefined ? {} : { providerRegistered: registered }),
+            ...(status.email === undefined ? {} : { email: status.email }),
+            ...(status.subscriptionType === undefined ? {} : { subscriptionType: status.subscriptionType }),
+            ...(status.planTier === undefined ? {} : { planTier: status.planTier }),
+            ...(status.accessExpiresAt === undefined ? {} : { accessExpiresAt: status.accessExpiresAt }),
+            ...(status.accessExpiresInMinutes === undefined ? {} : { accessExpiresInMinutes: status.accessExpiresInMinutes }),
+            ...(status.source === undefined ? {} : { source: status.source }),
+            recordConfigured: status.recordConfigured,
+            ...(status.lastSyncAt === undefined ? {} : { lastSyncAt: status.lastSyncAt }),
+            ...(status.lastError === undefined ? {} : { lastError: status.lastError }),
+          }
+        },
+      })
+      return () => registration()
+    })
+  })
+
+  ctx.inject(['systemPrompt'], (promptCtx) => {
+    promptCtx.effect(() =>
+      promptCtx.systemPrompt.section({
+        name: 'tool:claude-code-account',
+        order: promptCtx.systemPrompt.getSectionOrder('TOOL_PTY'),
+        text: GUIDANCE,
+      }),
+    )
+  })
+}

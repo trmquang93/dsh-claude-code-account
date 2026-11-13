@@ -1,0 +1,20 @@
+# Claude Code account → DSH model provider.
+#
+# Mounts the Host half that keeps `llm-pi-ai/<provider>`'s stored OAuth grant
+# identical to the Claude Code account's keychain grant (refreshing once when
+# it expires and writing the rotated tokens back to Claude Code).
+#
+# The provider route itself is not declared here: the profile `cordis.patch.yml`
+# owns `llm-pi-ai.providers`, so a route added by a bundle patch would be
+# replaced wholesale by the profile's own provider dict. Add `anthropic` there
+# (see the README) before selecting a Claude model.
+- insert:
+    - id: claude-code-account
+      name: '@trmquang93/dsh-claude-code-account'
+      config:
+        # `default` → ~/.claude, the profile a plain `claude auth login` writes.
+        # Add `accounts` or an absolute `configDir` for another login.
+        account: default
+        # The pi-ai route DSH reads the credential record for. Keep it in step
+        # with `llm-pi-ai.providers` in the profile patch.
+        provider: anthropic
