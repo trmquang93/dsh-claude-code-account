@@ -69,7 +69,8 @@ the credential and never the route.
     refreshLeadMs: 600000         # refresh when the access token is this close
     intervalMs: 300000            # how often the timer re-checks
     writeBack: true               # write rotated tokens back into the keychain
-    claudeCommand: claude         # used for `claude auth status --json` metadata
+    claudeCommand: claude         # used for `claude auth status --json` metadata and the login flow
+    loginTimeoutMs: 1800000       # how long a started login waits for its code
 ```
 
 The account name selects the Claude Code config directory, and the directory
@@ -116,6 +117,23 @@ The tool returns no secret values:
 
 `action: "sync"` forces a reconcile pass (refreshing when needed).
 
+## Repairing a sign-in that lapsed (no terminal)
+
+A refresh token lives about 30 days from the last refresh. When it is gone,
+`sync` fails with `invalid_grant: Refresh token expired` and the account needs a
+new OAuth grant. The tool drives that sign-in itself:
+
+| step | call | what happens |
+|---|---|---|
+| 1 | `claude_code_account action:"login"` (optional `email`) | spawns `claude auth login` for the configured account and returns `loginUrl` |
+| 2 | open `loginUrl`, approve in the browser | Anthropic's consent page — it needs a signed-in browser, nothing can skip it |
+| 3 | `claude_code_account action:"submit_code" code:"<the code shown>"` | writes the code to the CLI's stdin, waits for the exit, then syncs the fresh grant into the record |
+| — | `claude_code_account action:"cancel_login"` | abandons a pending sign-in (also implied by starting another one) |
+
+The code goes to the CLI, never into a log or the tool output, and the login
+expires after 30 minutes of no code. Nothing is typed in a terminal: the agent
+opens the URL, reads the code off the page, and submits it.
+
 ## What can go wrong
 
 - **The plugin owns `llm-pi-ai/<provider>`.** Signing out or signing in to the
@@ -127,13 +145,14 @@ The tool returns no secret values:
   but the CLI keeps its old chain. The record reports the failure via
   `lastError`; re-enable the CLI by running `claude auth login` for the account.
 - **An account that was never signed in** fails with an actionable
-  `run "claude auth login"` message instead of silently leaving DSH keyless.
+  `run "claude auth login"` message instead of silently leaving DSH keyless; use
+  `action:"login"` to sign in from DSH instead.
 - **macOS only for the keychain read.** Other platforms fall back to
   `<configDir>/.credentials.json`, which is where Claude Code stores its grant
   on Linux. Nothing else is platform-specific.
 - **Claude Code must keep working with the account.** The plugin writes rotated
   tokens back, but if the account's refresh token has expired, both sides need a
-  fresh `claude auth login`.
+  fresh `claude auth login` — `action:"login"` + `action:"submit_code"` does it.
 
 ## Release
 
@@ -148,8 +167,10 @@ the README and the LICENSE.
 ## Tests
 
 `node --test test/` covers the decision logic (which side wins, when a network
-refresh happens, write-back), the keychain-service naming, document merging, and
-the record shape, all with injected fakes.
+refresh happens, write-back), the keychain-service naming, document merging, the
+record shape, and the login driver (URL parsing through the CLI's ANSI/OSC-8
+banner, the code reaching stdin once, refused codes, timeouts, retry and cancel),
+all with injected fakes.
 
 ## Verify a mounted account
 
