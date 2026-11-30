@@ -65,7 +65,9 @@ test('normalizeConfig resolves an account to its config directory and keychain s
   assert.equal(normalizeConfig({}, HOME).account, 'default')
   assert.equal(normalizeConfig({}, HOME).configDir, `${HOME}/.claude`)
   assert.equal(normalizeConfig({}, HOME).keychainService, 'Claude Code-credentials')
-  assert.throws(() => normalizeConfig({ account: 'nobody' }, HOME), /unknown account "nobody"/)
+  // An unlisted, well-formed name is a new account in ~/.claude-<name>.
+  assert.equal(normalizeConfig({ account: 'nobody' }, HOME).configDir, `${HOME}/.claude-nobody`)
+  assert.throws(() => normalizeConfig({ account: '../etc' }, HOME), /invalid account name/)
 })
 
 test('grantFromDocument drops documents without a usable Claude Code grant', () => {

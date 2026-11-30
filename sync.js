@@ -25,7 +25,7 @@
 
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -41,8 +41,8 @@ export const OAUTH_TOKEN_URL = 'https://platform.claude.com/v1/oauth/token'
 /** Claude Code's public OAuth client id. */
 export const OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 
-/** Account names a Claude Code installation is known by; `default` is the plain `claude auth login` directory. */
-export const DEFAULT_ACCOUNTS = { default: '.claude', personal: '.claude-personal', work: '.claude' }
+/** Built-in account names; `default` is the plain `claude auth login` directory, any other name falls back to `~/.claude-<name>`. */
+export const DEFAULT_ACCOUNTS = { default: '.claude', personal: '.claude-personal' }
 
 /** pi-ai provider route whose stored credential DSH reads. */
 export const DEFAULT_PROVIDER = 'anthropic'
@@ -96,20 +96,29 @@ export function normalizeConfig(config = {}, home = homedir()) {
   }
 }
 
+/** Account names that map to `~/.claude-<name>` without being listed in `accounts`. */
+export const ACCOUNT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+
 /**
  * Map an account name to the Claude Code config directory it uses.
+ *
+ * A name listed in `accounts` uses that directory. Any other well-formed name
+ * is a new account in `~/.claude-<name>`, the directory a second
+ * `CLAUDE_CONFIG_DIR` login conventionally uses, so a login can create it.
  * @param {string} account - account name (`personal`, `work`, …).
  * @param {Record<string, string>} [accounts] - name → directory suffix map.
  * @param {string} [home] - home directory.
  * @returns {string} absolute config directory.
  */
 export function configDirFor(account, accounts = DEFAULT_ACCOUNTS, home = homedir()) {
-  const suffix = accounts[account]
+  const suffix = Object.hasOwn(accounts, account) ? accounts[account] : undefined
   if (suffix === undefined) {
-    throw new Error(
-      `claude-code-account: unknown account "${account}" (known accounts: ${Object.keys(accounts).join(', ')}); ` +
-        'set `accounts` in the plugin config or pass an absolute `configDir`',
-    )
+    if (!ACCOUNT_NAME_PATTERN.test(account)) {
+      throw new Error(
+        `claude-code-account: invalid account name "${account}"; use letters, digits, "-" or "_"`,
+      )
+    }
+    return join(home, `.claude-${account}`)
   }
   if (suffix.startsWith('/') || suffix.startsWith('~')) {
     return suffix.startsWith('~') ? join(home, suffix.slice(1).replace(/^\/+/, '')) : suffix
@@ -452,7 +461,8 @@ export function createAccountSync(options) {
   /**
    * One reconcile pass: make the keychain and DSH's record hold the same,
    * usable grant, refreshing once when neither side has one.
-   * @param {{force?: boolean, signal?: AbortSignal}} [options] - force a refresh.
+   * @param {{force?: boolean, adopt?: boolean}} [options] - `force` refreshes over
+   *   the network; `adopt` treats the stored record as another account's and replaces it.
    * @returns {Promise<object>} the status after the pass.
    */
   async function syncOnce(syncOptions = {}) {
@@ -461,8 +471,12 @@ export function createAccountSync(options) {
       const read = await readClaudeCodeDocument()
       const keychainGrant = read === undefined ? undefined : grantFromDocument(read.doc)
       const record = await readRecord()
+      // `adopt` means the record holds another account's grant: ignore it, and
+      // overwrite it with this account's.
       const recordGrant =
-        record?.kind === 'grant' && record.payload?.type === 'oauth' ? record.payload : undefined
+        syncOptions.adopt !== true && record?.kind === 'grant' && record.payload?.type === 'oauth'
+          ? record.payload
+          : undefined
       state.recordConfigured = record !== undefined
       state.account = config.account
       if (keychainGrant?.subscriptionType !== undefined) state.subscriptionType = keychainGrant.subscriptionType
@@ -542,5 +556,55 @@ export function createAccountSync(options) {
     }
   }
 
-  return { config, recordKey, syncOnce, status, readClaudeCodeDocument }
+  /**
+   * Read-only view of this account's sign-in: nothing is refreshed or written.
+   * @returns {Promise<object>} account facts, `signedIn: false` without a grant.
+   */
+  async function inspect() {
+    const read = await readClaudeCodeDocument()
+    const grant = read === undefined ? undefined : grantFromDocument(read.doc)
+    const base = { account: config.account, configDir: config.configDir, keychainService: config.keychainService }
+    if (grant === undefined) return { ...base, signedIn: false }
+    await accountInfo()
+    return {
+      ...base,
+      signedIn: true,
+      email: state.email,
+      subscriptionType: grant.subscriptionType ?? state.subscriptionType,
+      accessExpiresAt: iso(grant.expires),
+    }
+  }
+
+  /**
+   * Sign this account out of Claude Code: delete its keychain item and its
+   * `.credentials.json`. The config directory (history, settings) is kept.
+   * Never touches DSH's credential record; the caller guarantees the account
+   * is not the one the record serves.
+   * @returns {Promise<{removed: boolean}>} whether a sign-in was found.
+   */
+  async function signOut() {
+    let removed = false
+    try {
+      await execFileImpl('security', ['delete-generic-password', '-s', config.keychainService, '-a', user], {
+        timeout: KEYCHAIN_TIMEOUT_MS,
+      })
+      removed = true
+    } catch {
+      // No keychain item: the grant may only live in the credentials file.
+    }
+    try {
+      await readFile(credentialFile, 'utf8')
+      await rm(credentialFile)
+      removed = true
+    } catch {
+      // No credentials file.
+    }
+    if (await readClaudeCodeDocument() !== undefined) {
+      throw new Error(`claude-code-account: could not sign "${config.account}" out (keychain service "${config.keychainService}")`)
+    }
+    state.email = undefined
+    return { removed }
+  }
+
+  return { config, recordKey, syncOnce, status, inspect, signOut, readClaudeCodeDocument }
 }

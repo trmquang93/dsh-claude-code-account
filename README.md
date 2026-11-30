@@ -60,17 +60,18 @@ the credential and never the route.
 - id: claude-code-account
   name: '@trmquang93/dsh-claude-code-account'
   config:
-    account: default              # default/work → ~/.claude, personal → ~/.claude-personal
+    account: default              # initial account: default → ~/.claude, any other name → ~/.claude-<name>
     provider: anthropic           # pi-ai route whose record this plugin owns
-    accounts:                     # optional: extra name → config-dir map
-      personal: .claude-personal
-      work: .claude
+    accounts:                     # optional: name → config-dir map for non-standard directories
+      office: .claude-office-2024
     configDir: /abs/dir           # optional: an absolute CLAUDE_CONFIG_DIR instead
     refreshLeadMs: 600000         # refresh when the access token is this close
     intervalMs: 300000            # how often the timer re-checks
     writeBack: true               # write rotated tokens back into the keychain
     claudeCommand: claude         # used for `claude auth status --json` metadata and the login flow
     loginTimeoutMs: 1800000       # how long a started login waits for its code
+    stateFile: /abs/file.json     # optional: where the active account is remembered
+                                  # (default $DSH_HOME/claude-code-account.json)
 ```
 
 The account name selects the Claude Code config directory, and the directory
@@ -78,8 +79,8 @@ selects the keychain item:
 
 | account | config dir | keychain service |
 |---|---|---|
-| `default`, `work` | `~/.claude` | `Claude Code-credentials` |
-| `personal` | `~/.claude-personal` | `Claude Code-credentials-<sha256(absolute dir)[:8]>` |
+| `default` | `~/.claude` | `Claude Code-credentials` |
+| any other name, e.g. `personal`, `work` | `~/.claude-<name>` | `Claude Code-credentials-<sha256(absolute dir)[:8]>` |
 | any `configDir` | that directory | `Claude Code-credentials`, or the suffix above for a non-default directory |
 
 That is exactly how Claude Code namespaces several logins in one keychain, so a
@@ -117,6 +118,45 @@ The tool returns no secret values:
 
 `action: "sync"` forces a reconcile pass (refreshing when needed).
 
+## Account manager page
+
+The plugin adds a **Claude accounts** entry to the Web sidebar. The page lists
+every signed-in account (found under `~/.claude` and `~/.claude-*`) with its
+email, plan and token lifetime, marks the active one, and has:
+
+- **Use this account** — switches the `anthropic` route to that account.
+- **Add an account** — type a name, press *Sign in*, open the Claude authorize
+  link, approve in the browser, paste the code shown, press *Submit*. The new
+  account becomes the active one; the others stay signed in.
+- **Remove** — signs an inactive account out of Claude Code (after a
+  confirmation): its keychain item and `.credentials.json` are deleted, so the
+  Claude Code CLI using that directory is signed out too. Its settings and
+  history stay. The active account cannot be removed; switch first.
+- **Refresh token** — forces a token refresh for the active account.
+
+The page talks to the plugin through the `claudeCodeAccounts/*` Typert Remotes
+and never sees a token. The `claude_code_account` tool offers the same actions.
+
+## Several accounts
+
+Any number of Claude Code accounts can be signed in; DSH's `anthropic` route
+uses one at a time, because it holds a single credential record. The plugin
+config `account` is the account used on the first start; after that the choice
+made with `switch` is remembered in the state file.
+
+| call | what happens |
+|---|---|
+| `claude_code_account action:"login" account:"work"` | signs in a **new** account in `~/.claude-work` (see the login steps below); the active account keeps working meanwhile |
+| `claude_code_account action:"submit_code" code:"…"` | finishes the login and makes that account the active one |
+| `claude_code_account action:"list"` | every signed-in account (found under `~/.claude` and `~/.claude-*`) with email and plan; the active one is marked |
+| `claude_code_account action:"remove" account:"work"` | signs an inactive account out (same as the page's Remove button) |
+| `claude_code_account action:"switch" account:"personal"` | writes that account's grant into the `anthropic` record; the next model request uses it |
+
+Switching first writes any refresh token DSH rotated for the outgoing account
+back to its keychain item, so neither account needs a new login afterwards.
+The record is replaced, never merged: a later expiry on the other account's
+grant cannot overwrite the new account's keychain.
+
 ## Repairing a sign-in that lapsed (no terminal)
 
 A refresh token lives about 30 days from the last refresh. When it is gone,
@@ -125,9 +165,9 @@ new OAuth grant. The tool drives that sign-in itself:
 
 | step | call | what happens |
 |---|---|---|
-| 1 | `claude_code_account action:"login"` (optional `email`) | spawns `claude auth login` for the configured account and returns `loginUrl` |
+| 1 | `claude_code_account action:"login"` (optional `account`, `email`) | spawns `claude auth login` for that account (default: the active one) and returns `loginUrl` |
 | 2 | open `loginUrl`, approve in the browser | Anthropic's consent page — it needs a signed-in browser, nothing can skip it |
-| 3 | `claude_code_account action:"submit_code" code:"<the code shown>"` | writes the code to the CLI's stdin, waits for the exit, then syncs the fresh grant into the record |
+| 3 | `claude_code_account action:"submit_code" code:"<the code shown>"` | writes the code to the CLI's stdin, waits for the exit, then activates the account and syncs its fresh grant into the record |
 | — | `claude_code_account action:"cancel_login"` | abandons a pending sign-in (also implied by starting another one) |
 
 The code goes to the CLI, never into a log or the tool output, and the login
